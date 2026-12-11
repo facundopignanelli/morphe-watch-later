@@ -11,6 +11,7 @@ plugins {
 }
 
 group = "app.watchlater.morphe"
+version = rootProject.version
 
 patches {
     about {

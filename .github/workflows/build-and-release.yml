@@ -27,33 +27,39 @@ jobs:
       - name: Cache Gradle
         uses: burrunan/gradle-cache-action@v3
 
+      - name: Determine bundle version
+        id: meta
+        run: |
+          BASE_VERSION=$(grep -E '^version\s*=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
+          BUNDLE_VERSION="${BASE_VERSION}.${{ github.run_number }}"
+          echo "bundle_version=$BUNDLE_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Run unit tests and API compatibility checks
         timeout-minutes: 20
-        run: ./gradlew :extensions:extension:testDebugUnitTest :patches:check --no-daemon
+        run: ./gradlew :extensions:extension:testDebugUnitTest :patches:check -Pversion="${{ steps.meta.outputs.bundle_version }}" --no-daemon
 
       - name: Generate and verify patches list
         timeout-minutes: 20
         run: |
-          ./gradlew :patches:generatePatchesList --no-daemon
+          ./gradlew :patches:generatePatchesList -Pversion="${{ steps.meta.outputs.bundle_version }}" --no-daemon
           cat patches-list.json
 
       # buildAndroid adds DEX to the .mpp archive in place, so it must run last.
       - name: Build Android patch bundle
         timeout-minutes: 20
-        run: ./gradlew :patches:buildAndroid --no-daemon
+        run: ./gradlew :patches:buildAndroid -Pversion="${{ steps.meta.outputs.bundle_version }}" --no-daemon
 
       - name: Prepare release bundle assets
         run: |
           mkdir -p dist
-          MPP_FILE=$(find patches/build/libs -maxdepth 1 -type f -name 'patches-*.mpp' ! -name '*sources*' ! -name '*javadoc*' | head -n 1)
+          MPP_FILE=$(find patches/build/libs -maxdepth 1 -type f -name 'patches*.mpp' ! -name '*sources*' ! -name '*javadoc*' | head -n 1)
           if [ -z "$MPP_FILE" ]; then
             echo "ERROR: No .mpp bundle found in patches/build/libs"
             ls -la patches/build/libs || true
             exit 1
           fi
           cp "$MPP_FILE" dist/patches-watch-later.mpp
-          BASE_VERSION=$(grep -E '^version\s*=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
-          BUNDLE_VERSION="${BASE_VERSION}.${{ github.run_number }}"
+          BUNDLE_VERSION="${{ steps.meta.outputs.bundle_version }}"
           CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%S)
           SHORT_SHA="${GITHUB_SHA::8}"
           REPO="${GITHUB_REPOSITORY}"
