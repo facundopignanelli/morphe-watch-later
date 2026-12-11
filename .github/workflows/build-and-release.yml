@@ -1,0 +1,96 @@
+name: Build & Release Watch Later Add-on
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-release:
+    name: Build & Publish Watch Later Add-on .mpp
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
+
+      - name: Run unit tests and API compatibility checks
+        timeout-minutes: 20
+        run: ./gradlew :extensions:extension:testDebugUnitTest :patches:check --no-daemon
+
+      - name: Generate and verify patches list
+        timeout-minutes: 20
+        run: |
+          ./gradlew :patches:generatePatchesList --no-daemon
+          cat patches-list.json
+
+      # buildAndroid adds DEX to the .mpp archive in place, so it must run last.
+      - name: Build Android patch bundle
+        timeout-minutes: 20
+        run: ./gradlew :patches:buildAndroid --no-daemon
+
+      - name: Prepare release bundle assets
+        run: |
+          mkdir -p dist
+          MPP_FILE=$(find patches/build/libs -maxdepth 1 -type f -name 'patches-*.mpp' ! -name '*sources*' ! -name '*javadoc*' | head -n 1)
+          if [ -z "$MPP_FILE" ]; then
+            echo "ERROR: No .mpp bundle found in patches/build/libs"
+            ls -la patches/build/libs || true
+            exit 1
+          fi
+          cp "$MPP_FILE" dist/patches-watch-later.mpp
+          BASE_VERSION=$(grep -E '^version\s*=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
+          BUNDLE_VERSION="${BASE_VERSION}.${{ github.run_number }}"
+          CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%S)
+          SHORT_SHA="${GITHUB_SHA::8}"
+          REPO="${GITHUB_REPOSITORY}"
+          python3 - "$BUNDLE_VERSION" "$CREATED_AT" "$SHORT_SHA" "$REPO" << 'PY' > dist/patches-bundle.json
+          import json
+          import sys
+
+          version, created_at, short_sha, repo = sys.argv[1:5]
+          payload = {
+              "created_at": created_at,
+              "description": f"Standalone Morphe Watch Later triage add-on built from {repo}@{short_sha}",
+              "download_url": f"https://github.com/{repo}/releases/download/latest/patches-watch-later.mpp",
+              "signature_download_url": "",
+              "version": version,
+          }
+          print(json.dumps(payload, indent=2))
+          PY
+          ls -lh dist/
+          cat dist/patches-bundle.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="latest"
+          NOTES="Standalone **Watch Later triage** Morphe add-on bundle (\`${GITHUB_SHA::8}\`). Stacks directly on top of official **Morphe Patches**."
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --clobber --repo "$REPO"
+            gh release edit "$TAG" --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --repo "$REPO"
+          else
+            gh release create "$TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --repo "$REPO"
+          fi
+          gh release view "$TAG" --repo "$REPO"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: watch-later-addon-bundle
+          path: dist
