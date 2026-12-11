@@ -34,30 +34,49 @@ import app.morphe.extension.youtube.patches.VideoInformation;
 import app.morphe.extension.youtube.shared.ShortsPlayerState;
 import app.morphe.extension.youtube.shared.VideoState;
 import app.watchlater.morphe.extension.WatchLaterApiClient.ApiException;
+import app.watchlater.morphe.extension.WatchLaterBadgeCache.BadgeEntry;
+import app.watchlater.morphe.extension.WatchLaterBadgeCache.BadgesResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.ActionResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.StateResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.VideoLookupResponse;
 
 /**
- * Coordinates Watch Later triage state, Switchyard API calls, native playback navigation,
- * player overlay button updates, and end-of-video completion prompts.
+ * Coordinates Watch Later triage state, Switchyard API calls, Watch Later playlist/queue
+ * detection, skip chips, player overlay button updates, and end-of-video completion prompts.
  */
 @SuppressWarnings("unused")
 public final class WatchLaterTriageController {
 
+    private static final String WATCH_LATER_PLAYLIST_ID = "WL";
+    private static final String WATCH_LATER_BROWSE_ID = "VLWL";
     private static final long END_OF_VIDEO_TOLERANCE_MS = 1_500L;
     private static final long COMPLETION_DEDUPE_WINDOW_MS = 4_000L;
+    private static final long PENDING_NEXT_WINDOW_MS = 8_000L;
+    private static final long BADGE_CACHE_STALE_MS = 30_000L;
 
     private static final WatchLaterTriageState STATE = new WatchLaterTriageState();
+    private static final WatchLaterBadgeCache BADGE_CACHE = new WatchLaterBadgeCache();
     private static final AtomicBoolean ACTION_IN_FLIGHT = new AtomicBoolean(false);
+    private static final AtomicBoolean BADGES_FETCH_IN_FLIGHT = new AtomicBoolean(false);
+
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
         Thread t = new Thread(runnable, "morphe-wl-triage");
         t.setDaemon(true);
         return t;
     });
+    private static final ExecutorService BADGE_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread t = new Thread(runnable, "morphe-wl-badges");
+        t.setDaemon(true);
+        return t;
+    });
 
+    private static volatile String currentBrowseId = "";
     @Nullable
     private static volatile String lastSeenVideoId;
+    @Nullable
+    private static volatile String pendingNextVideoId;
+    private static volatile long pendingNextUntilMs;
+
     @Nullable
     private static String lastCompletionVideoId;
     private static long lastCompletionTimestampMs;
@@ -74,9 +93,29 @@ public final class WatchLaterTriageController {
         return STATE;
     }
 
+    public static WatchLaterBadgeCache getBadgeCache() {
+        return BADGE_CACHE;
+    }
+
     public static boolean isTriageControlsVisible() {
         return Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())
                 && STATE.isTriageControlsVisible();
+    }
+
+    public static boolean isOnWatchLaterBrowsePage() {
+        return WATCH_LATER_BROWSE_ID.equals(currentBrowseId);
+    }
+
+    public static boolean isPlayingWatchLaterPlaylist() {
+        try {
+            return WATCH_LATER_PLAYLIST_ID.equals(VideoInformation.getPlaylistId());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isWatchLaterContextForQueue() {
+        return isPlayingWatchLaterPlaylist() || STATE.isTriageActive();
     }
 
     public static boolean isLegacyPlayerControlsEnabled() {
@@ -85,6 +124,76 @@ public final class WatchLaterTriageController {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * Hooked onto browse fragment ID updates to detect when the Watch Later playlist view (VLWL) opens.
+     */
+    public static void onBrowseIdChanged(@Nullable String browseId) {
+        try {
+            String normalized = browseId == null ? "" : browseId.trim();
+            if (normalized.equals(currentBrowseId)) {
+                if (WATCH_LATER_BROWSE_ID.equals(normalized)) {
+                    ensureBadgesLoadedAsync(false);
+                }
+                return;
+            }
+            currentBrowseId = normalized;
+            if (WATCH_LATER_BROWSE_ID.equals(normalized)
+                    && Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
+                ensureBadgesLoadedAsync(false);
+                WatchLaterChipBadge.refreshVisibleViews();
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "onBrowseIdChanged failure", ex);
+        }
+    }
+
+    /**
+     * Pre-warms or refreshes the Watch Later badge cache asynchronously if stale or forced.
+     */
+    public static void ensureBadgesLoadedAsync(boolean force) {
+        if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
+            return;
+        }
+        String token = getToken();
+        if (token.isEmpty()) {
+            return;
+        }
+        if (!force && !BADGE_CACHE.isStale(BADGE_CACHE_STALE_MS)) {
+            return;
+        }
+        if (!BADGES_FETCH_IN_FLIGHT.compareAndSet(false, true)) {
+            return;
+        }
+
+        String serverUrl = getServerUrl();
+        BADGE_EXECUTOR.execute(() -> {
+            try {
+                BadgesResponse response = WatchLaterApiClient.fetchBadges(serverUrl, token);
+                BADGE_CACHE.applyBadgesResponse(response);
+
+                String activeId = STATE.getCurrentVideoId();
+                if (activeId != null && STATE.isTriageControlsVisible()) {
+                    BadgeEntry currentEntry = BADGE_CACHE.getByVideoId(activeId);
+                    if (currentEntry != null) {
+                        STATE.activateOnVideo(
+                                currentEntry.videoId,
+                                currentEntry.title,
+                                currentEntry.skipsLeft,
+                                BADGE_CACHE.getMaxSkips()
+                        );
+                    }
+                }
+
+                WatchLaterChipBadge.refreshVisibleViews();
+                refreshOverlayButtons();
+            } catch (Exception ex) {
+                Logger.printDebug(() -> "Watch Later badge fetch failed: " + ex.getMessage());
+            } finally {
+                BADGES_FETCH_IN_FLIGHT.set(false);
+            }
+        });
     }
 
     /**
@@ -111,6 +220,7 @@ public final class WatchLaterTriageController {
             try {
                 StateResponse state = WatchLaterApiClient.fetchState(serverUrl, token);
                 STATE.applyStateResponse(state, true);
+                ensureBadgesLoadedAsync(false);
                 if (!state.authOk) {
                     String msg = state.authError.isEmpty()
                             ? str("morphe_wl_triage_toast_cookies_expired")
@@ -128,6 +238,7 @@ public final class WatchLaterTriageController {
                 STATE.setBusy(false);
                 ACTION_IN_FLIGHT.set(false);
                 refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
             }
         });
     }
@@ -142,16 +253,25 @@ public final class WatchLaterTriageController {
             }
             lastSeenVideoId = videoId;
 
-            if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())
-                    || !STATE.isTriageActive()) {
+            if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
                 return;
             }
 
-            dismissCompletionUi();
+            boolean inWlPlaylist = isPlayingWatchLaterPlaylist();
+            boolean isPendingNext = videoId.equals(pendingNextVideoId)
+                    && System.currentTimeMillis() < pendingNextUntilMs;
+            if (isPendingNext) {
+                pendingNextVideoId = null;
+                pendingNextUntilMs = 0L;
+            }
 
-            String expectedId = STATE.getCurrentVideoId();
-            if (videoId.equals(expectedId)) {
-                refreshOverlayButtons();
+            if (inWlPlaylist) {
+                activateForWatchLaterVideo(videoId);
+                return;
+            }
+
+            if (!isPendingNext && !STATE.isTriageActive()) {
+                WatchLaterChipBadge.refreshVisibleViews();
                 return;
             }
 
@@ -159,6 +279,13 @@ public final class WatchLaterTriageController {
             if (token.isEmpty()) {
                 STATE.exitTriage();
                 refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
+                return;
+            }
+
+            if (videoId.equals(STATE.getCurrentVideoId())) {
+                refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
                 return;
             }
 
@@ -167,11 +294,22 @@ public final class WatchLaterTriageController {
                 try {
                     VideoLookupResponse lookup = WatchLaterApiClient.lookupVideo(serverUrl, token, videoId);
                     STATE.applyVideoLookup(videoId, lookup);
+                    if (lookup.found && lookup.inQueue && lookup.item != null) {
+                        BADGE_CACHE.upsertSkipState(
+                                lookup.item.videoId,
+                                lookup.item.title,
+                                lookup.item.skipCount,
+                                lookup.item.skipsLeft
+                        );
+                    }
                 } catch (Exception ex) {
                     Logger.printDebug(() -> "Watch Later video lookup failed: " + ex.getMessage());
-                    STATE.exitTriage();
+                    if (!isPlayingWatchLaterPlaylist()) {
+                        STATE.exitTriage();
+                    }
                 } finally {
                     refreshOverlayButtons();
+                    WatchLaterChipBadge.refreshVisibleViews();
                 }
             });
         } catch (Exception ex) {
@@ -184,6 +322,19 @@ public final class WatchLaterTriageController {
      */
     public static void onVideoStateChanged(@Nullable VideoState state) {
         try {
+            if (state == null || !Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
+                return;
+            }
+
+            if ((state == VideoState.NEW || state == VideoState.PLAYING) && isPlayingWatchLaterPlaylist()) {
+                String currentVid = lastSeenVideoId;
+                if (currentVid != null && !currentVid.isEmpty()
+                        && (!STATE.isTriageControlsVisible() || !currentVid.equals(STATE.getCurrentVideoId()))) {
+                    activateForWatchLaterVideo(currentVid);
+                }
+                return;
+            }
+
             if (!isTriageControlsVisible() || state != VideoState.ENDED) {
                 return;
             }
@@ -196,46 +347,99 @@ public final class WatchLaterTriageController {
                 return;
             }
 
-            String videoId = STATE.getCurrentVideoId();
-            if (videoId == null || videoId.isEmpty()) {
+            String finishedVideoId = STATE.getCurrentVideoId();
+            if (finishedVideoId == null || finishedVideoId.isEmpty()) {
                 return;
             }
 
             long now = System.currentTimeMillis();
             synchronized (WatchLaterTriageController.class) {
-                if (videoId.equals(lastCompletionVideoId)
+                if (finishedVideoId.equals(lastCompletionVideoId)
                         && (now - lastCompletionTimestampMs) < COMPLETION_DEDUPE_WINDOW_MS) {
                     return;
                 }
-                lastCompletionVideoId = videoId;
+                lastCompletionVideoId = finishedVideoId;
                 lastCompletionTimestampMs = now;
             }
 
             String mode = STATE.getOnCompleteMode();
             if (WatchLaterTriageState.COMPLETE_MODE_AUTO_REMOVE.equals(mode)) {
-                performComplete(true);
+                performCompleteForVideo(finishedVideoId, true);
             } else {
-                Utils.runOnMainThread(() -> showCompletionDialog(videoId));
+                Utils.runOnMainThread(() -> showCompletionDialog(finishedVideoId));
             }
         } catch (Exception ex) {
             Logger.printException(() -> "onVideoStateChanged failure", ex);
         }
     }
 
+    private static void activateForWatchLaterVideo(String videoId) {
+        String token = getToken();
+        if (token.isEmpty()) {
+            return;
+        }
+
+        BadgeEntry cached = BADGE_CACHE.getByVideoId(videoId);
+        int initialSkipsLeft = cached != null ? cached.skipsLeft : BADGE_CACHE.getMaxSkips();
+        String initialTitle = cached != null ? cached.title : null;
+        STATE.activateOnVideo(videoId, initialTitle, initialSkipsLeft, BADGE_CACHE.getMaxSkips());
+        refreshOverlayButtons();
+        ensureBadgesLoadedAsync(false);
+        WatchLaterChipBadge.refreshVisibleViews();
+
+        String serverUrl = getServerUrl();
+        EXECUTOR.execute(() -> {
+            try {
+                VideoLookupResponse lookup = WatchLaterApiClient.lookupVideo(serverUrl, token, videoId);
+                if (!videoId.equals(lastSeenVideoId) && !isPlayingWatchLaterPlaylist()) {
+                    return;
+                }
+                if (lookup.found && lookup.inQueue && lookup.item != null) {
+                    STATE.applyVideoLookup(videoId, lookup);
+                    BADGE_CACHE.upsertSkipState(
+                            lookup.item.videoId,
+                            lookup.item.title,
+                            lookup.item.skipCount,
+                            lookup.item.skipsLeft
+                    );
+                } else if (isPlayingWatchLaterPlaylist()) {
+                    // Video is newly in YouTube WL before Switchyard periodic sync; keep controls active.
+                    STATE.activateOnVideo(
+                            videoId,
+                            null,
+                            BADGE_CACHE.getMaxSkips(),
+                            BADGE_CACHE.getMaxSkips()
+                    );
+                } else {
+                    STATE.applyVideoLookup(videoId, lookup);
+                }
+            } catch (Exception ex) {
+                Logger.printDebug(() -> "WL video sync lookup failed: " + ex.getMessage());
+            } finally {
+                refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
+            }
+        });
+    }
+
     public static void performSkip() {
-        executeVideoAction(ActionType.SKIP, false);
+        executeVideoAction(ActionType.SKIP, STATE.getCurrentVideoId(), false);
     }
 
     public static void performDelete() {
-        executeVideoAction(ActionType.DELETE, false);
+        executeVideoAction(ActionType.DELETE, STATE.getCurrentVideoId(), false);
     }
 
     public static void performSaveAudio() {
-        executeVideoAction(ActionType.SAVE_AUDIO, false);
+        executeVideoAction(ActionType.SAVE_AUDIO, STATE.getCurrentVideoId(), false);
     }
 
     public static void performComplete(boolean removeFromWl) {
-        executeVideoAction(ActionType.COMPLETE, removeFromWl);
+        performCompleteForVideo(STATE.getCurrentVideoId(), removeFromWl);
+    }
+
+    public static void performCompleteForVideo(@Nullable String videoId, boolean removeFromWl) {
+        executeVideoAction(ActionType.COMPLETE, videoId, removeFromWl);
     }
 
     public static void performReshuffle() {
@@ -255,6 +459,7 @@ public final class WatchLaterTriageController {
             try {
                 StateResponse state = WatchLaterApiClient.reshuffle(serverUrl, token);
                 STATE.applyStateResponse(state, true);
+                ensureBadgesLoadedAsync(false);
                 Utils.runOnMainThread(() -> Utils.showSnackbarShort(str("morphe_wl_triage_toast_reshuffled")));
                 if (state.current != null && !state.current.videoId.isEmpty()) {
                     openWatchLaterVideo(state.current.videoId);
@@ -267,6 +472,7 @@ public final class WatchLaterTriageController {
                 STATE.setBusy(false);
                 ACTION_IN_FLIGHT.set(false);
                 refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
             }
         });
     }
@@ -282,6 +488,7 @@ public final class WatchLaterTriageController {
             try {
                 WatchLaterApiClient.syncNow(serverUrl, token);
                 Utils.runOnMainThread(() -> Utils.showSnackbarShort(str("morphe_wl_triage_toast_sync_started")));
+                ensureBadgesLoadedAsync(true);
             } catch (Exception ex) {
                 handleApiError("performSyncNow", ex);
             }
@@ -292,6 +499,7 @@ public final class WatchLaterTriageController {
         dismissCompletionUi();
         STATE.exitTriage();
         refreshOverlayButtons();
+        WatchLaterChipBadge.refreshVisibleViews();
         Utils.runOnMainThread(() -> Utils.showSnackbarShort(str("morphe_wl_triage_toast_exited")));
     }
 
@@ -383,8 +591,11 @@ public final class WatchLaterTriageController {
                                     : "";
                             WatchLaterTriageSettings.WATCH_LATER_TRIAGE_SERVER_URL.save(enteredUrl);
                             WatchLaterTriageSettings.WATCH_LATER_TRIAGE_API_TOKEN.save(enteredToken);
-                            if (launchAfterSave && !enteredToken.isEmpty()) {
-                                launchTriage();
+                            if (!enteredToken.isEmpty()) {
+                                ensureBadgesLoadedAsync(true);
+                                if (launchAfterSave) {
+                                    launchTriage();
+                                }
                             }
                         })
                         .setCancelButton()
@@ -402,11 +613,15 @@ public final class WatchLaterTriageController {
         COMPLETE
     }
 
-    private static void executeVideoAction(ActionType actionType, boolean removeFromWl) {
+    private static void executeVideoAction(
+            ActionType actionType,
+            @Nullable String targetVideoId,
+            boolean removeFromWl
+    ) {
         if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
             return;
         }
-        String videoId = STATE.getCurrentVideoId();
+        String videoId = targetVideoId != null ? targetVideoId : STATE.getCurrentVideoId();
         if (videoId == null || videoId.isEmpty()) {
             return;
         }
@@ -435,6 +650,7 @@ public final class WatchLaterTriageController {
                     case COMPLETE -> WatchLaterApiClient.complete(serverUrl, token, videoId, removeFromWl, idempotencyKey);
                 };
 
+                updateBadgeCacheAfterAction(actionType, videoId, removeFromWl, response);
                 STATE.applyActionResponse(response);
                 showActionFeedback(actionType, removeFromWl, response);
 
@@ -449,8 +665,32 @@ public final class WatchLaterTriageController {
                 STATE.setBusy(false);
                 ACTION_IN_FLIGHT.set(false);
                 refreshOverlayButtons();
+                WatchLaterChipBadge.refreshVisibleViews();
             }
         });
+    }
+
+    private static void updateBadgeCacheAfterAction(
+            ActionType actionType,
+            String videoId,
+            boolean removeFromWl,
+            ActionResponse response
+    ) {
+        switch (actionType) {
+            case SKIP -> {
+                if (response.overflowed) {
+                    BADGE_CACHE.removeVideo(videoId);
+                } else {
+                    BADGE_CACHE.upsertSkipState(videoId, null, response.skipCount, response.skipsLeft);
+                }
+            }
+            case DELETE, SAVE_AUDIO -> BADGE_CACHE.removeVideo(videoId);
+            case COMPLETE -> {
+                if (removeFromWl) {
+                    BADGE_CACHE.removeVideo(videoId);
+                }
+            }
+        }
     }
 
     private static void showActionFeedback(
@@ -474,9 +714,6 @@ public final class WatchLaterTriageController {
     private static void showCompletionDialog(String videoId) {
         Utils.verifyOnMainThread();
         try {
-            if (!videoId.equals(STATE.getCurrentVideoId())) {
-                return;
-            }
             Activity activity = Utils.getActivity();
             if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
                 return;
@@ -500,11 +737,11 @@ public final class WatchLaterTriageController {
                     .addContent(messageView)
                     .setOkButton(str("morphe_wl_triage_complete_remove_next"), () -> {
                         cancelCompletionTimerOnly();
-                        performComplete(true);
+                        performCompleteForVideo(videoId, true);
                     })
                     .setNeutralButton(str("morphe_wl_triage_complete_keep_next"), () -> {
                         cancelCompletionTimerOnly();
-                        performComplete(false);
+                        performCompleteForVideo(videoId, false);
                     })
                     .setCancelButton(WatchLaterTriageController::cancelCompletionTimerOnly)
                     .build();
@@ -538,9 +775,7 @@ public final class WatchLaterTriageController {
                         }
                         activeCompletionTimer = null;
                         dialog.dismiss();
-                        if (videoId.equals(STATE.getCurrentVideoId())) {
-                            performComplete(true);
-                        }
+                        performCompleteForVideo(videoId, true);
                     }
                 };
                 activeCompletionTimer = timer;
@@ -575,7 +810,9 @@ public final class WatchLaterTriageController {
     }
 
     private static void openWatchLaterVideo(String nextVideoId) {
-        String watchUrl = "https://www.youtube.com/watch?v=" + nextVideoId;
+        pendingNextVideoId = nextVideoId;
+        pendingNextUntilMs = System.currentTimeMillis() + PENDING_NEXT_WINDOW_MS;
+        String watchUrl = "https://www.youtube.com/watch?v=" + nextVideoId + "&list=" + WATCH_LATER_PLAYLIST_ID;
         Utils.runOnMainThread(() -> {
             try {
                 if (LoadVideoPatch.openUrl(watchUrl, false)) {

@@ -304,6 +304,22 @@ public final class WatchLaterTriageState {
         }
     }
 
+    public synchronized void activateOnVideo(
+            String videoId,
+            @Nullable String title,
+            int skipsLeft,
+            int maxSkips
+    ) {
+        this.triageActive = true;
+        this.inQueue = true;
+        this.currentVideoId = videoId;
+        if (title != null) {
+            this.currentTitle = title;
+        }
+        this.maxSkips = Math.max(1, maxSkips);
+        this.skipsLeft = Math.max(0, skipsLeft);
+    }
+
     public synchronized void exitTriage() {
         this.triageActive = false;
         this.inQueue = false;

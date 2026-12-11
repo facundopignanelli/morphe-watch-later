@@ -34,6 +34,7 @@ public final class WatchLaterTriageAddOn {
             });
             AddOnApi.addVideoIdListener(WatchLaterTriageController::onVideoIdChanged);
             AddOnApi.addVideoStateListener(WatchLaterTriageController::onVideoStateChanged);
+            WatchLaterTriageController.ensureBadgesLoadedAsync(false);
         } catch (Throwable ex) {
             Logger.printException(() -> "WatchLaterTriageAddOn register failure", ex);
         }

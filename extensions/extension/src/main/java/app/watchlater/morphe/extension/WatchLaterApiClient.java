@@ -16,6 +16,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 
+import app.watchlater.morphe.extension.WatchLaterBadgeCache.BadgesResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.ActionResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.StateResponse;
 import app.watchlater.morphe.extension.WatchLaterTriageState.VideoLookupResponse;
@@ -54,6 +55,12 @@ public final class WatchLaterApiClient {
             throws IOException, JSONException {
         String body = request("GET", serverUrl, "/api/watch-later/state", token, null);
         return WatchLaterTriageState.parseStateResponse(body);
+    }
+
+    public static BadgesResponse fetchBadges(String serverUrl, String token)
+            throws IOException, JSONException {
+        String body = request("GET", serverUrl, "/api/watch-later/badges", token, null);
+        return WatchLaterBadgeCache.parseBadgesResponse(body);
     }
 
     public static VideoLookupResponse lookupVideo(String serverUrl, String token, String videoId)

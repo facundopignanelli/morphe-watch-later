@@ -8,4 +8,8 @@ public class VideoInformation {
     public static long getVideoTime() {
         return 0L;
     }
+
+    public static String getPlaylistId() {
+        return "";
+    }
 }

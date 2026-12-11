@@ -160,4 +160,18 @@ public class WatchLaterTriageStateTest {
         assertFalse(triage.isTriageControlsVisible());
         assertNull(triage.getCurrentVideoId());
     }
+
+    @Test
+    public void activateOnVideoEnablesControlsImmediatelyForWlPlayback() {
+        WatchLaterTriageState triage = new WatchLaterTriageState();
+        assertFalse(triage.isTriageControlsVisible());
+
+        triage.activateOnVideo("wlVideo0001", "WL Item", 2, 5);
+        assertTrue(triage.isTriageActive());
+        assertTrue(triage.isTriageControlsVisible());
+        assertEquals("wlVideo0001", triage.getCurrentVideoId());
+        assertEquals("WL Item", triage.getCurrentTitle());
+        assertEquals(2, triage.getSkipsLeft());
+        assertEquals("\u00BB2", triage.formatSkipOverlayText());
+    }
 }

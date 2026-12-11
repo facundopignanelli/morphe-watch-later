@@ -2,22 +2,34 @@ package app.watchlater.morphe.patches
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.mutableClassDefByOrNull
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.resourceXmlOrNull
+import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.watchlater.morphe.patches.Constants.COMPATIBILITY_YOUTUBE
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 private const val ADDON_PREFS_PATH = "morphe_addon_prefs.xml"
 private const val ADDON_CLASS = "Lapp/watchlater/morphe/extension/WatchLaterTriageAddOn;"
+private const val CONTROLLER_CLASS = "Lapp/watchlater/morphe/extension/WatchLaterTriageController;"
+private const val CHIP_BADGE_CLASS = "Lapp/watchlater/morphe/extension/WatchLaterChipBadge;"
 private const val TOOLBAR_BUTTON_CLASS = "Lapp/watchlater/morphe/extension/WatchLaterToolbarButton;"
 private const val MORPHE_ADDON_MANAGER_CLASS = "Lapp/morphe/extension/youtube/addon/AddOnManager;"
 private const val MORPHE_PREF_FRAGMENT_CLASS = "Lapp/morphe/extension/youtube/settings/preference/YouTubePreferenceFragment;"
 private const val MORPHE_TOOLBAR_PATCH_CLASS = "Lapp/morphe/extension/youtube/patches/ToolBarPatch;"
+private const val MORPHE_ORIGINAL_TITLES_CLASS = "Lapp/morphe/extension/youtube/patches/originaltitles/RestoreOriginalTitlesPatch;"
+private val MORPHE_BROWSE_ID_CLASSES = listOf(
+    "Lapp/morphe/extension/youtube/patches/components/LayoutComponentsFilter;",
+    "Lapp/morphe/extension/youtube/patches/PlaylistSearchPatch;",
+    "Lapp/morphe/extension/youtube/patches/ChannelSearchPatch;",
+)
 
 private val DRAWABLE_FILES = listOf(
     "morphe_yt_wl_delete.xml",
@@ -186,5 +198,61 @@ val watchLaterTriagePatch = patch(
             0,
             "invoke-static { p0, p1, p2 }, $TOOLBAR_BUTTON_CLASS->onToolbarButton(Ljava/lang/String;Landroid/view/View;Landroid/widget/ImageView;)V"
         )
+
+        // Hook browse ID changes (including VLWL Watch Later playlist page).
+        MORPHE_BROWSE_ID_CLASSES.forEach { targetClass ->
+            mutableClassDefByOrNull(targetClass)?.methods?.firstOrNull {
+                it.name == "setBrowseId" &&
+                    it.parameterTypes == listOf("Ljava/lang/String;") &&
+                    it.returnType == "V"
+            }?.addInstruction(
+                0,
+                "invoke-static/range { p0 .. p0 }, $CONTROLLER_CLASS->onBrowseIdChanged(Ljava/lang/String;)V"
+            )
+        }
+
+        // Decorate Watch Later queue panel & native playlist row titles, and Litho VLWL titles.
+        mutableClassDefByOrNull(MORPHE_ORIGINAL_TITLES_CLASS)?.methods?.let { methods ->
+            methods.firstOrNull {
+                it.name == "restoreOriginalTitle" &&
+                    it.parameterTypes == listOf("Landroid/widget/TextView;", "Ljava/lang/String;") &&
+                    it.returnType == "V"
+            }?.apply {
+                val instructions = implementation?.instructions.orEmpty()
+                instructions.indices
+                    .filter { instructions[it].opcode == Opcode.RETURN_VOID }
+                    .asReversed()
+                    .forEach { returnIndex ->
+                        addInstructionsAtControlFlowLabel(
+                            returnIndex,
+                            "invoke-static/range { p0 .. p1 }, $CHIP_BADGE_CLASS->decorateTitleView(Landroid/widget/TextView;Ljava/lang/String;)V"
+                        )
+                    }
+            }
+
+            methods.firstOrNull {
+                it.name == "onLithoTextLoaded" &&
+                    it.parameterTypes == listOf(
+                        "Lapp/morphe/extension/shared/patches/components/ContextInterface;",
+                        "Ljava/lang/CharSequence;"
+                    ) &&
+                    it.returnType == "Ljava/lang/CharSequence;"
+            }?.apply {
+                val instructions = implementation?.instructions.orEmpty()
+                instructions.indices
+                    .filter { instructions[it].opcode == Opcode.RETURN_OBJECT }
+                    .asReversed()
+                    .forEach { returnIndex ->
+                        val reg = getInstruction<OneRegisterInstruction>(returnIndex).registerA
+                        addInstructionsAtControlFlowLabel(
+                            returnIndex,
+                            """
+                                invoke-static/range { v$reg .. v$reg }, $CHIP_BADGE_CLASS->decorateLithoText(Ljava/lang/CharSequence;)Ljava/lang/CharSequence;
+                                move-result-object v$reg
+                            """
+                        )
+                    }
+            }
+        }
     }
 }
