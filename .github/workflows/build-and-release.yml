@@ -30,8 +30,11 @@ jobs:
       - name: Determine bundle version
         id: meta
         run: |
-          BASE_VERSION=$(grep -E '^version\s*=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
-          BUNDLE_VERSION="${BASE_VERSION}.${{ github.run_number }}"
+          BASE_VERSION=$(awk -F= '/^version[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' gradle.properties)
+          BASE_VERSION="${BASE_VERSION:-1.0.0}"
+          MAJOR_MINOR="${BASE_VERSION%.*}"
+          BUNDLE_VERSION="${MAJOR_MINOR}.${{ github.run_number }}"
+          echo "Resolved bundle version: $BUNDLE_VERSION"
           echo "bundle_version=$BUNDLE_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Run unit tests and API compatibility checks
