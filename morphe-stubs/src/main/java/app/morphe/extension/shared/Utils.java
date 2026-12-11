@@ -27,4 +27,8 @@ public class Utils {
 
     public static void showSnackbarLong(String message) {
     }
+
+    public static boolean isDarkModeEnabled() {
+        return false;
+    }
 }
