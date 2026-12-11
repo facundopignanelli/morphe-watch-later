@@ -5,6 +5,13 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'patches-bundle.json'
+      - 'patches-list.json'
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -16,7 +23,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          persist-credentials: false
+          fetch-depth: 0
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -61,20 +68,22 @@ jobs:
             ls -la patches/build/libs || true
             exit 1
           fi
-          cp "$MPP_FILE" dist/patches-watch-later.mpp
           BUNDLE_VERSION="${{ steps.meta.outputs.bundle_version }}"
+          cp "$MPP_FILE" "dist/patches-${BUNDLE_VERSION}.mpp"
+          cp "$MPP_FILE" "dist/patches-watch-later.mpp"
           CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%S)
           SHORT_SHA="${GITHUB_SHA::8}"
           REPO="${GITHUB_REPOSITORY}"
-          python3 - "$BUNDLE_VERSION" "$CREATED_AT" "$SHORT_SHA" "$REPO" << 'PY' > dist/patches-bundle.json
+          COMMIT_SUBJECT=$(git log -1 --pretty=%s)
+          python3 - "$BUNDLE_VERSION" "$CREATED_AT" "$SHORT_SHA" "$REPO" "$COMMIT_SUBJECT" << 'PY' > dist/patches-bundle.json
           import json
           import sys
 
-          version, created_at, short_sha, repo = sys.argv[1:5]
+          version, created_at, short_sha, repo, commit_subject = sys.argv[1:6]
           payload = {
               "created_at": created_at,
-              "description": f"Standalone Morphe Watch Later triage add-on built from {repo}@{short_sha}",
-              "download_url": f"https://github.com/{repo}/releases/download/latest/patches-watch-later.mpp",
+              "description": f"Standalone Morphe Watch Later triage add-on v{version} ({repo}@{short_sha}): {commit_subject}",
+              "download_url": f"https://github.com/{repo}/releases/download/v{version}/patches-{version}.mpp",
               "signature_download_url": "",
               "version": version,
           }
@@ -88,15 +97,42 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          TAG="latest"
-          NOTES="Standalone **Watch Later triage** Morphe add-on bundle (\`${GITHUB_SHA::8}\`). Stacks directly on top of official **Morphe Patches**."
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --clobber --repo "$REPO"
-            gh release edit "$TAG" --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --repo "$REPO"
+          BUNDLE_VERSION="${{ steps.meta.outputs.bundle_version }}"
+          VERSION_TAG="v${BUNDLE_VERSION}"
+          NOTES="Standalone **Watch Later triage** Morphe add-on bundle \`v${BUNDLE_VERSION}\` (\`${GITHUB_SHA::8}\`). Stacks directly on top of official **Morphe Patches**."
+
+          COMPAT_TAG="latest"
+          if gh release view "$COMPAT_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$COMPAT_TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --clobber --repo "$REPO"
+            gh release edit "$COMPAT_TAG" --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --latest=false --repo "$REPO"
           else
-            gh release create "$TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --repo "$REPO"
+            gh release create "$COMPAT_TAG" dist/patches-watch-later.mpp dist/patches-bundle.json --title "Watch Later Triage Add-on (latest)" --notes "$NOTES" --latest=false --repo "$REPO"
           fi
-          gh release view "$TAG" --repo "$REPO"
+
+          if gh release view "$VERSION_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION_TAG" "dist/patches-${BUNDLE_VERSION}.mpp" dist/patches-bundle.json --clobber --repo "$REPO"
+            gh release edit "$VERSION_TAG" --title "Watch Later Triage Add-on ${VERSION_TAG}" --notes "$NOTES" --latest --repo "$REPO"
+          else
+            gh release create "$VERSION_TAG" "dist/patches-${BUNDLE_VERSION}.mpp" dist/patches-bundle.json --title "Watch Later Triage Add-on ${VERSION_TAG}" --notes "$NOTES" --latest --repo "$REPO"
+          fi
+          gh release view "$VERSION_TAG" --repo "$REPO"
+
+      - name: Commit bundle metadata to main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_VERSION="${{ steps.meta.outputs.bundle_version }}"
+          cp dist/patches-bundle.json patches-bundle.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches-bundle.json patches-list.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish bundle v${BUNDLE_VERSION} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          else
+            echo "No bundle metadata changes to commit."
+          fi
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
