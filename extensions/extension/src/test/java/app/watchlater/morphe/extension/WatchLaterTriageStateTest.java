@@ -193,4 +193,22 @@ public class WatchLaterTriageStateTest {
         assertFalse(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
                 null, until, 8_000L, true));
     }
+
+    @Test
+    public void cancelsPlaylistAutoplayOnlyDuringActiveNonRepeatingTriage() {
+        assertTrue(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTOPLAY", true, true, false));
+
+        // Must not interfere with repeat-one, manual NEXT, disabled triage, or normal browsing.
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTOPLAY", true, true, true));
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "NEXT", true, true, false));
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTOPLAY", false, true, false));
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTOPLAY", true, false, false));
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                null, true, true, false));
+    }
 }

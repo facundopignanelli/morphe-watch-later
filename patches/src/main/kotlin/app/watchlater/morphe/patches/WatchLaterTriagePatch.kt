@@ -34,6 +34,7 @@ private const val MORPHE_ADDON_MANAGER_CLASS = "Lapp/morphe/extension/youtube/ad
 private const val MORPHE_PREF_FRAGMENT_CLASS = "Lapp/morphe/extension/youtube/settings/preference/YouTubePreferenceFragment;"
 private const val MORPHE_TOOLBAR_PATCH_CLASS = "Lapp/morphe/extension/youtube/patches/ToolBarPatch;"
 private const val MORPHE_ORIGINAL_TITLES_CLASS = "Lapp/morphe/extension/youtube/patches/originaltitles/RestoreOriginalTitlesPatch;"
+private const val MORPHE_DISABLE_PLAYLIST_AUTOPLAY_CLASS = "Lapp/morphe/extension/youtube/patches/DisablePlaylistAutoplayPatch;"
 private val MORPHE_BROWSE_ID_CLASSES = listOf(
     "Lapp/morphe/extension/youtube/patches/components/LayoutComponentsFilter;",
     "Lapp/morphe/extension/youtube/patches/PlaylistSearchPatch;",
@@ -307,5 +308,23 @@ val watchLaterTriagePatch = patch(
                 """
             )
         }
+
+        // Prevent YouTube's &list=WL playlist auto-advance from interrupting the completion prompt.
+        mutableClassDefByOrNull(MORPHE_DISABLE_PLAYLIST_AUTOPLAY_CLASS)?.methods?.firstOrNull {
+            it.name == "shouldSkipPlaylistAutoplay" &&
+                it.parameterTypes == listOf("Ljava/lang/Enum;") &&
+                it.returnType == "Z" &&
+                (it.implementation?.registerCount ?: 0) >= 2
+        }?.addInstructions(
+            0,
+            """
+                invoke-static { p0 }, $CONTROLLER_CLASS->shouldSkipPlaylistAutoplay(Ljava/lang/Enum;)Z
+                move-result v0
+                if-eqz v0, :wl_continue_autoplay
+                return v0
+                :wl_continue_autoplay
+                nop
+            """
+        )
     }
 }

@@ -27,6 +27,7 @@ import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.youtube.patches.DisablePlaylistAutoplayPatch;
 import app.morphe.extension.youtube.patches.LegacyPlayerControlsPatch;
 import app.morphe.extension.youtube.patches.LoadVideoPatch;
 import app.morphe.extension.youtube.patches.LoopVideoPatch;
@@ -811,6 +812,44 @@ public final class WatchLaterTriageController {
                 }
             }
         });
+    }
+
+    /**
+     * Hooked onto {@code DisablePlaylistAutoplayPatch.shouldSkipPlaylistAutoplay(Enum)} so
+     * YouTube's built-in {@code &list=WL} auto-advance does not skip past our end-of-video
+     * completion countdown dialog while Watch Later triage is active.
+     */
+    public static boolean shouldSkipPlaylistAutoplay(@Nullable Enum<?> navigationIntent) {
+        String intentName = navigationIntent != null ? navigationIntent.name() : null;
+        boolean enabled = Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get());
+        boolean repeating = false;
+        try {
+            repeating = DisablePlaylistAutoplayPatch.isRepeatingVideo();
+        } catch (Throwable ignored) {
+            // Ignore when DisablePlaylistAutoplayPatch is absent.
+        }
+        boolean skip = shouldSkipPlaylistAutoplayName(
+                intentName,
+                enabled,
+                STATE.isTriageActive(),
+                repeating
+        );
+        if (skip) {
+            Logger.printDebug(() -> "Cancelling WL playlist AUTOPLAY while Watch Later triage handles completion");
+        }
+        return skip;
+    }
+
+    static boolean shouldSkipPlaylistAutoplayName(
+            @Nullable String intentName,
+            boolean enabled,
+            boolean triageActive,
+            boolean repeating
+    ) {
+        return enabled
+                && triageActive
+                && !repeating
+                && "AUTOPLAY".equals(intentName);
     }
 
     /**
