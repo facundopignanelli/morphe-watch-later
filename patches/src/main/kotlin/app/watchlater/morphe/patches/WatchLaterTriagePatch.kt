@@ -1,18 +1,27 @@
 package app.watchlater.morphe.patches
 
+import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
+import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.fieldAccess
+import app.morphe.patcher.literal
+import app.morphe.patcher.methodCall
+import app.morphe.patcher.opcode
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.mutableClassDefByOrNull
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.resourceXmlOrNull
+import app.morphe.patcher.string
 import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.watchlater.morphe.patches.Constants.COMPATIBILITY_YOUTUBE
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -29,6 +38,26 @@ private val MORPHE_BROWSE_ID_CLASSES = listOf(
     "Lapp/morphe/extension/youtube/patches/components/LayoutComponentsFilter;",
     "Lapp/morphe/extension/youtube/patches/PlaylistSearchPatch;",
     "Lapp/morphe/extension/youtube/patches/ChannelSearchPatch;",
+)
+
+private object EngagementPanelControllerFingerprint : Fingerprint(
+    returnType = "L",
+    parameters = listOf("L", "L", "Z", "Z"),
+    filters = listOf(
+        string("EngagementPanelController: cannot show EngagementPanel before EngagementPanelController.init() has been called."),
+        methodCall(smali = "Lj$/util/Optional;->orElse(Ljava/lang/Object;)Ljava/lang/Object;"),
+        methodCall(smali = "Lj$/util/Optional;->orElse(Ljava/lang/Object;)Ljava/lang/Object;"),
+        opcode(opcode = Opcode.CHECK_CAST, location = MatchAfterWithin(4)),
+        opcode(opcode = Opcode.IF_EQZ, location = MatchAfterImmediately()),
+        opcode(opcode = Opcode.IGET_OBJECT, location = MatchAfterWithin(40)),
+        literal(45615449L),
+        methodCall(smali = "Ljava/util/ArrayDeque;->iterator()Ljava/util/Iterator;"),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            type = "Ljava/lang/String;",
+            location = MatchAfterWithin(10)
+        )
+    )
 )
 
 private val DRAWABLE_FILES = listOf(
@@ -253,6 +282,30 @@ val watchLaterTriagePatch = patch(
                         )
                     }
             }
+        }
+
+        // Suppress auto-opening the fullscreen side playlist panel when Watch Later triage advances.
+        EngagementPanelControllerFingerprint.matchOrNull()?.let { match ->
+            val panelIdField = match.instructionMatches.last().fieldReference
+            val panelIdIndex = match.instructionMatches[5].index
+            val instr = match.method.getInstruction<TwoRegisterInstruction>(panelIdIndex)
+            val panelIdRegister = "v${instr.registerA}"
+            val panelRegister = "v${instr.registerB}"
+            match.method.addInstructions(
+                panelIdIndex,
+                """
+                    if-eqz $panelRegister, :wl_panel_null_check
+                    iget-object $panelIdRegister, $panelRegister, $panelIdField
+                    invoke-static { $panelIdRegister }, $CONTROLLER_CLASS->shouldSuppressEngagementPanel(Ljava/lang/String;)Z
+                    move-result $panelIdRegister
+                    if-eqz $panelIdRegister, :wl_panel_shown
+                    const/4 $panelIdRegister, 0x0
+                    return-object $panelIdRegister
+                    :wl_panel_shown
+                    :wl_panel_null_check
+                    nop
+                """
+            )
         }
     }
 }

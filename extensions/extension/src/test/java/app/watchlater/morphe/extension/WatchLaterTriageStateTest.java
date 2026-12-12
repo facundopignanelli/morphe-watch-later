@@ -174,4 +174,23 @@ public class WatchLaterTriageStateTest {
         assertEquals(2, triage.getSkipsLeft());
         assertEquals("\u00BB2", triage.formatSkipOverlayText());
     }
+
+    @Test
+    public void suppressesFullscreenPlaylistPanelOnlyWithinTransitionWindow() {
+        long until = 10_000L;
+        assertTrue(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                "engagement-panel-playlist", until, 8_000L, true));
+        assertTrue(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                "engagement-panel-playlist", until, 10_000L, true));
+
+        // Expired window, non-fullscreen, or other panels must not be suppressed.
+        assertFalse(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                "engagement-panel-playlist", until, 10_001L, true));
+        assertFalse(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                "engagement-panel-playlist", until, 8_000L, false));
+        assertFalse(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                "comment-section", until, 8_000L, true));
+        assertFalse(WatchLaterTriageController.shouldSuppressPanelWithinWindow(
+                null, until, 8_000L, true));
+    }
 }

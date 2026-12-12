@@ -31,6 +31,7 @@ import app.morphe.extension.youtube.patches.LegacyPlayerControlsPatch;
 import app.morphe.extension.youtube.patches.LoadVideoPatch;
 import app.morphe.extension.youtube.patches.LoopVideoPatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
+import app.morphe.extension.youtube.shared.PlayerType;
 import app.morphe.extension.youtube.shared.ShortsPlayerState;
 import app.morphe.extension.youtube.shared.VideoState;
 import app.watchlater.morphe.extension.WatchLaterApiClient.ApiException;
@@ -49,9 +50,11 @@ public final class WatchLaterTriageController {
 
     private static final String WATCH_LATER_PLAYLIST_ID = "WL";
     private static final String WATCH_LATER_BROWSE_ID = "VLWL";
+    private static final String FULLSCREEN_PLAYLIST_PANEL_ID = "engagement-panel-playlist";
     private static final long END_OF_VIDEO_TOLERANCE_MS = 1_500L;
     private static final long COMPLETION_DEDUPE_WINDOW_MS = 4_000L;
     private static final long PENDING_NEXT_WINDOW_MS = 8_000L;
+    private static final long FULLSCREEN_PANEL_SUPPRESS_WINDOW_MS = 5_000L;
     private static final long BADGE_CACHE_STALE_MS = 30_000L;
 
     private static final WatchLaterTriageState STATE = new WatchLaterTriageState();
@@ -76,6 +79,7 @@ public final class WatchLaterTriageController {
     @Nullable
     private static volatile String pendingNextVideoId;
     private static volatile long pendingNextUntilMs;
+    private static volatile long suppressPlaylistPanelUntilMs;
 
     @Nullable
     private static String lastCompletionVideoId;
@@ -809,9 +813,51 @@ public final class WatchLaterTriageController {
         });
     }
 
+    /**
+     * Hooked onto YouTube's EngagementPanelController so advancing Watch Later videos while
+     * in landscape fullscreen does not pop open the side playlist queue overlay.
+     */
+    public static boolean shouldSuppressEngagementPanel(@Nullable String panelId) {
+        if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
+            return false;
+        }
+        return shouldSuppressPanelWithinWindow(
+                panelId,
+                suppressPlaylistPanelUntilMs,
+                System.currentTimeMillis(),
+                isFullscreenPlayer()
+        );
+    }
+
+    static boolean shouldSuppressPanelWithinWindow(
+            @Nullable String panelId,
+            long suppressUntilMs,
+            long nowMs,
+            boolean fullscreen
+    ) {
+        if (!fullscreen || !FULLSCREEN_PLAYLIST_PANEL_ID.equals(panelId)) {
+            return false;
+        }
+        return suppressUntilMs > 0L && nowMs <= suppressUntilMs;
+    }
+
+    private static boolean isFullscreenPlayer() {
+        try {
+            PlayerType type = PlayerType.getCurrent();
+            return type == PlayerType.WATCH_WHILE_FULLSCREEN
+                    || type == PlayerType.WATCH_WHILE_SLIDING_MAXIMIZED_FULLSCREEN;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static void openWatchLaterVideo(String nextVideoId) {
         pendingNextVideoId = nextVideoId;
-        pendingNextUntilMs = System.currentTimeMillis() + PENDING_NEXT_WINDOW_MS;
+        long now = System.currentTimeMillis();
+        pendingNextUntilMs = now + PENDING_NEXT_WINDOW_MS;
+        suppressPlaylistPanelUntilMs = isFullscreenPlayer()
+                ? now + FULLSCREEN_PANEL_SUPPRESS_WINDOW_MS
+                : 0L;
         String watchUrl = "https://www.youtube.com/watch?v=" + nextVideoId + "&list=" + WATCH_LATER_PLAYLIST_ID;
         Utils.runOnMainThread(() -> {
             try {
