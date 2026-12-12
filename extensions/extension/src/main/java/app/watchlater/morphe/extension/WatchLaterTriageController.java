@@ -7,6 +7,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.CountDownTimer;
+import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.widget.Button;
@@ -20,6 +21,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -52,8 +54,8 @@ public final class WatchLaterTriageController {
     private static final String WATCH_LATER_PLAYLIST_ID = "WL";
     private static final String WATCH_LATER_BROWSE_ID = "VLWL";
     private static final String FULLSCREEN_PLAYLIST_PANEL_ID = "engagement-panel-playlist";
-    private static final long END_OF_VIDEO_TOLERANCE_MS = 1_500L;
-    private static final long COMPLETION_DEDUPE_WINDOW_MS = 4_000L;
+    private static final long END_OF_VIDEO_TOLERANCE_MS = 5_000L;
+    private static final long COMPLETION_DEDUPE_WINDOW_MS = 5_000L;
     private static final long PENDING_NEXT_WINDOW_MS = 8_000L;
     private static final long FULLSCREEN_PANEL_SUPPRESS_WINDOW_MS = 5_000L;
     private static final long BADGE_CACHE_STALE_MS = 30_000L;
@@ -62,6 +64,7 @@ public final class WatchLaterTriageController {
     private static final WatchLaterBadgeCache BADGE_CACHE = new WatchLaterBadgeCache();
     private static final AtomicBoolean ACTION_IN_FLIGHT = new AtomicBoolean(false);
     private static final AtomicBoolean BADGES_FETCH_IN_FLIGHT = new AtomicBoolean(false);
+    private static final AtomicLong COMPLETION_DIALOG_GENERATION = new AtomicLong(0L);
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
         Thread t = new Thread(runnable, "morphe-wl-triage");
@@ -257,6 +260,7 @@ public final class WatchLaterTriageController {
                 return;
             }
             lastSeenVideoId = videoId;
+            dismissCompletionUi();
 
             if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
                 return;
@@ -340,41 +344,52 @@ public final class WatchLaterTriageController {
                 return;
             }
 
-            if (!isTriageControlsVisible() || state != VideoState.ENDED) {
-                return;
+            if (state == VideoState.ENDED) {
+                handleVideoCompleted(true);
             }
-            if (isLoopVideoEnabled() || isSleepTimerEndingVideo() || isShortsOpen()) {
-                return;
-            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "onVideoStateChanged failure", ex);
+        }
+    }
 
+    private static void handleVideoCompleted(boolean checkEndTolerance) {
+        if (!Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get())) {
+            return;
+        }
+        if (!isTriageControlsVisible()) {
+            return;
+        }
+        if (isLoopVideoEnabled() || isSleepTimerEndingVideo() || isShortsOpen() || isRepeatingVideoSafe()) {
+            return;
+        }
+
+        if (checkEndTolerance) {
             long videoLength = getVideoLengthSafe();
             if (videoLength > 0 && getVideoTimeSafe() + END_OF_VIDEO_TOLERANCE_MS < videoLength) {
                 return;
             }
+        }
 
-            String finishedVideoId = STATE.getCurrentVideoId();
-            if (finishedVideoId == null || finishedVideoId.isEmpty()) {
+        String finishedVideoId = STATE.getCurrentVideoId();
+        if (finishedVideoId == null || finishedVideoId.isEmpty()) {
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        synchronized (WatchLaterTriageController.class) {
+            if (finishedVideoId.equals(lastCompletionVideoId)
+                    && (now - lastCompletionTimestampMs) < COMPLETION_DEDUPE_WINDOW_MS) {
                 return;
             }
+            lastCompletionVideoId = finishedVideoId;
+            lastCompletionTimestampMs = now;
+        }
 
-            long now = System.currentTimeMillis();
-            synchronized (WatchLaterTriageController.class) {
-                if (finishedVideoId.equals(lastCompletionVideoId)
-                        && (now - lastCompletionTimestampMs) < COMPLETION_DEDUPE_WINDOW_MS) {
-                    return;
-                }
-                lastCompletionVideoId = finishedVideoId;
-                lastCompletionTimestampMs = now;
-            }
-
-            String mode = STATE.getOnCompleteMode();
-            if (WatchLaterTriageState.COMPLETE_MODE_AUTO_REMOVE.equals(mode)) {
-                performCompleteForVideo(finishedVideoId, true);
-            } else {
-                Utils.runOnMainThread(() -> showCompletionDialog(finishedVideoId));
-            }
-        } catch (Exception ex) {
-            Logger.printException(() -> "onVideoStateChanged failure", ex);
+        String mode = STATE.getOnCompleteMode();
+        if (WatchLaterTriageState.COMPLETE_MODE_AUTO_REMOVE.equals(mode)) {
+            performCompleteForVideo(finishedVideoId, true);
+        } else {
+            Utils.runOnMainThread(() -> showCompletionDialog(finishedVideoId));
         }
     }
 
@@ -724,7 +739,8 @@ public final class WatchLaterTriageController {
                 return;
             }
 
-            dismissCompletionUi();
+            COMPLETION_DIALOG_GENERATION.incrementAndGet();
+            dismissCompletionUiOnMainThread();
 
             boolean isManual = WatchLaterTriageState.COMPLETE_MODE_MANUAL.equals(STATE.getOnCompleteMode());
             int seconds = resolveCountdownSeconds();
@@ -751,12 +767,15 @@ public final class WatchLaterTriageController {
                     .setCancelButton(WatchLaterTriageController::cancelCompletionTimerOnly)
                     .build();
 
-            dialog.getDialog().setOnDismissListener(d -> {
-                cancelCompletionTimerOnly();
-                if (activeCompletionDialog == dialog) {
-                    activeCompletionDialog = null;
-                }
-            });
+            if (dialog.getDialog() != null) {
+                dialog.getDialog().setCanceledOnTouchOutside(false);
+                dialog.getDialog().setOnDismissListener(d -> {
+                    cancelCompletionTimerOnly();
+                    if (activeCompletionDialog == dialog) {
+                        activeCompletionDialog = null;
+                    }
+                });
+            }
 
             activeCompletionDialog = dialog;
             dialog.show();
@@ -799,17 +818,32 @@ public final class WatchLaterTriageController {
         }
     }
 
+    static boolean shouldDismissForGeneration(long expectedGen, long currentGen) {
+        return expectedGen == currentGen;
+    }
+
+    private static void dismissCompletionUiOnMainThread() {
+        cancelCompletionTimerOnly();
+        CustomDialog dialog = activeCompletionDialog;
+        activeCompletionDialog = null;
+        if (dialog != null) {
+            try {
+                dialog.dismiss();
+            } catch (Exception ignored) {
+                // Dialog window may already be detached.
+            }
+        }
+    }
+
     private static void dismissCompletionUi() {
+        long targetGen = COMPLETION_DIALOG_GENERATION.incrementAndGet();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dismissCompletionUiOnMainThread();
+            return;
+        }
         Utils.runOnMainThread(() -> {
-            cancelCompletionTimerOnly();
-            CustomDialog dialog = activeCompletionDialog;
-            activeCompletionDialog = null;
-            if (dialog != null) {
-                try {
-                    dialog.dismiss();
-                } catch (Exception ignored) {
-                    // Dialog window may already be detached.
-                }
+            if (shouldDismissForGeneration(targetGen, COMPLETION_DIALOG_GENERATION.get())) {
+                dismissCompletionUiOnMainThread();
             }
         });
     }
@@ -822,12 +856,7 @@ public final class WatchLaterTriageController {
     public static boolean shouldSkipPlaylistAutoplay(@Nullable Enum<?> navigationIntent) {
         String intentName = navigationIntent != null ? navigationIntent.name() : null;
         boolean enabled = Boolean.TRUE.equals(WatchLaterTriageSettings.WATCH_LATER_TRIAGE_ENABLED.get());
-        boolean repeating = false;
-        try {
-            repeating = DisablePlaylistAutoplayPatch.isRepeatingVideo();
-        } catch (Throwable ignored) {
-            // Ignore when DisablePlaylistAutoplayPatch is absent.
-        }
+        boolean repeating = isRepeatingVideoSafe();
         boolean skip = shouldSkipPlaylistAutoplayName(
                 intentName,
                 enabled,
@@ -836,6 +865,7 @@ public final class WatchLaterTriageController {
         );
         if (skip) {
             Logger.printDebug(() -> "Cancelling WL playlist AUTOPLAY while Watch Later triage handles completion");
+            handleVideoCompleted(false);
         }
         return skip;
     }
@@ -849,7 +879,15 @@ public final class WatchLaterTriageController {
         return enabled
                 && triageActive
                 && !repeating
-                && "AUTOPLAY".equals(intentName);
+                && ("AUTOPLAY".equals(intentName) || "AUTONAV".equals(intentName));
+    }
+
+    private static boolean isRepeatingVideoSafe() {
+        try {
+            return DisablePlaylistAutoplayPatch.isRepeatingVideo();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**

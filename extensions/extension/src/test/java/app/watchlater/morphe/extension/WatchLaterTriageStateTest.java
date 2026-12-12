@@ -198,10 +198,14 @@ public class WatchLaterTriageStateTest {
     public void cancelsPlaylistAutoplayOnlyDuringActiveNonRepeatingTriage() {
         assertTrue(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
                 "AUTOPLAY", true, true, false));
+        assertTrue(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTONAV", true, true, false));
 
         // Must not interfere with repeat-one, manual NEXT, disabled triage, or normal browsing.
         assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
                 "AUTOPLAY", true, true, true));
+        assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
+                "AUTONAV", true, true, true));
         assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
                 "NEXT", true, true, false));
         assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
@@ -210,5 +214,12 @@ public class WatchLaterTriageStateTest {
                 "AUTOPLAY", true, false, false));
         assertFalse(WatchLaterTriageController.shouldSkipPlaylistAutoplayName(
                 null, true, true, false));
+    }
+
+    @Test
+    public void completionDismissalOnlyAppliesWhenGenerationMatches() {
+        assertTrue(WatchLaterTriageController.shouldDismissForGeneration(4L, 4L));
+        assertFalse(WatchLaterTriageController.shouldDismissForGeneration(4L, 5L));
+        assertFalse(WatchLaterTriageController.shouldDismissForGeneration(5L, 4L));
     }
 }
